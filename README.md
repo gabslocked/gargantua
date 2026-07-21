@@ -4,7 +4,7 @@
 
 Raytracer relativístico **em tempo real** de um buraco negro de Schwarzschild, rodando direto no navegador. Cada pixel integra uma geodésica nula na métrica de Schwarzschild (RS = 1, c = G = 1) dentro de um fragment shader GLSL — nada é pré-renderizado.
 
-![Gargantua — buraco negro renderizado em tempo real](docs/screenshot.png)
+![Aproximação da câmera ao buraco negro, renderizada em tempo real](docs/approach.gif)
 
 ## Física
 
