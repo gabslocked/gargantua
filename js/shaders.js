@@ -33,6 +33,7 @@ uniform float uDiskBright;
 uniform float uStarBright;
 uniform float uSkyFloor;
 uniform float uRotSpeed;
+uniform int   uLite;   // 1 = MINIMAL profile: cheaper noise + sparser sky
 
 #define RS 1.0
 #define PI 3.14159265359
@@ -124,7 +125,7 @@ vec3 milkyWay(vec3 d) {
   vec3 n = normalize(vec3(0.25, 1.0, 0.15));
   float w = dot(d, n);
   float band = exp(-w * w * 7.0);
-  float clouds = fbm(d * 3.1 + 2.7);
+  float clouds = uLite == 1 ? fbm3(d * 3.1 + 2.7) : fbm(d * 3.1 + 2.7);
   float wisps  = fbm3(d * 7.4 + 9.1);
   float dust   = fbm3(d * 5.6 + 4.3);
   vec3 col = mix(vec3(0.04, 0.07, 0.20), vec3(0.42, 0.24, 0.52), clamp(clouds * 1.5 - 0.18, 0.0, 1.0));
@@ -138,8 +139,10 @@ vec3 background(vec3 d) {
   col += milkyWay(d);
   col += starLayer(d,                          55.0,  0.952, 13.0);
   col += starLayer(d.yzx * vec3(1., -1., 1.),  95.0,  0.952, 57.0);
-  col += starLayer(d.zxy * vec3(-1., 1., 1.), 160.0,  0.952, 91.0);
-  col += starLayer(d.yxz * vec3(1., 1., -1.), 265.0,  0.968, 23.0);
+  if (uLite == 0) {
+    col += starLayer(d.zxy * vec3(-1., 1., 1.), 160.0,  0.952, 91.0);
+    col += starLayer(d.yxz * vec3(1., 1., -1.), 265.0,  0.968, 23.0);
+  }
   return col * uStarBright;
 }
 
@@ -163,7 +166,8 @@ vec3 diskShade(vec3 q, float qr, vec3 rayDir, out float alpha, out float turbDbg
   // turbulence: domain warp x1.5, inner detail, azimuthal streaks x22, dark lanes
   // (base keeps the full five-octave fbm; secondary fields use the cheap variant)
   float warp = fbm3(vec3(sp * 0.30, uTime * 0.035)) * 1.5;
-  float base = fbm(vec3(sp * 0.55 + warp, qr * 0.22));
+  float base = uLite == 1 ? fbm3(vec3(sp * 0.55 + warp, qr * 0.22))
+                          : fbm(vec3(sp * 0.55 + warp, qr * 0.22));
   float innerMask = smoothstep(18.0, 4.0, qr);
   float fine = fbm3(vec3(sp * 2.3, 3.7 + warp * 0.6));
   float turb = mix(0.72, 1.55, base) * mix(1.0, 0.62 + 0.9 * fine, innerMask);
@@ -208,6 +212,7 @@ void main() {
   float minR = 1e5;
   float lastR = length(ro);
   int stepsUsed = 0;
+  bool escaped = false;
 
   int crossCount = 0;
   int validCross = 0;
@@ -223,7 +228,7 @@ void main() {
     minR = min(minR, r);
 
     if (r < 1.03 * RS) { trans = 0.0; break; }          // captured: pure black horizon
-    if (r > 45.0 && dot(pos, vel) > 0.0) break;         // escaped
+    if (r > 45.0 && dot(pos, vel) > 0.0) { escaped = true; break; }
 
     // exact Schwarzschild photon acceleration
     vec3 h = cross(pos, vel);
@@ -231,7 +236,11 @@ void main() {
     float r2 = r * r;
     vec3 acc = -1.5 * RS * h2 / (r2 * r2 * r) * pos;
 
-    float dt = max(0.012, r * mix(0.02, 0.06, smoothstep(6.0, 20.0, r)));
+    // adaptive stepping: fine near the photon sphere where curvature matters,
+    // coarser far out; outbound far rays sprint to the escape radius (plane
+    // crossings still register — the y sign test is step-size independent)
+    float dt = max(0.012, r * mix(0.02, 0.075, smoothstep(6.0, 24.0, r)));
+    if (r > 26.0 && dot(pos, vel) > 0.0) dt *= 1.8;
     vel = normalize(vel + acc * dt);
     vec3 npos = pos + vel * dt;
 
@@ -275,11 +284,14 @@ void main() {
     if (trans < 0.02) break;
   }
 
-  // lensed background sampled along the final escape direction
+  // lensed background sampled along the final escape direction; rays that
+  // exhaust the step budget deep in the field fade to black instead of
+  // painting an unlensed fake sky over the shadow (visible at low budgets)
   vec3 bgc = vec3(0.0);
   if (trans > 0.0) {
+    float budget = escaped ? 1.0 : smoothstep(2.5, 8.0, lastR);
     bgc = background(normalize(vel));
-    col += trans * bgc * clamp((lastR - 1.03) * 0.45, 0.45, 1.0);
+    col += trans * bgc * budget * clamp((lastR - 1.03) * 0.45, 0.45, 1.0);
   }
 
   // photon ring at the critical impact parameter

@@ -4,8 +4,8 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
-import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { RAY_VERT, RAY_FRAG, COMPOSITE_VERT, COMPOSITE_FRAG } from './shaders.js';
 
@@ -24,17 +24,20 @@ const REDUCED = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 if (SHOT) document.body.classList.add('shot', 'ready');
 
 const PROFILES = [
+  { name: 'MINIMAL', steps: 200, dpr: 0.75, lite: true }, // no-GPU / software-GL survival mode
   { name: 'STANDARD', steps: 200, dpr: 1 },
   { name: 'HIGH', steps: 320, dpr: 1.5 },
   { name: 'CINEMATIC', steps: 460, dpr: 2 },
 ];
-let qIndex = 2; // no q -> CINEMATIC (may be lowered by the GPU-tier probe below)
+let qIndex = 3; // no q -> CINEMATIC (may be lowered by the GPU-tier probe below)
 const HAS_Q = qs.has('q');
 if (HAS_Q) {
   const q = (qs.get('q') || '').toLowerCase();
   const idx = PROFILES.findIndex(p => p.name.toLowerCase() === q);
-  qIndex = idx >= 0 ? idx : 1; // invalid q -> HIGH
+  qIndex = idx >= 0 ? idx : 2; // invalid q -> HIGH
 }
+const URL_FPS = parseInt(qs.get('fps'), 10);
+const URL_SCALE = parseFloat(qs.get('scale')); // dev: pin the internal render scale
 
 /* ================= DOM ================= */
 
@@ -82,6 +85,7 @@ try {
     powerPreference: 'high-performance',
     depth: false,     // fullscreen-quad pipeline: no depth/stencil anywhere,
     stencil: false,   // saves fill-rate and memory bandwidth on every pass
+    preserveDrawingBuffer: SHOT, // stills must survive compositing for capture tools
   });
 } catch (e) {
   showRecover('WEBGL CONTEXT UNAVAILABLE — ' + e.message);
@@ -104,8 +108,8 @@ if (!HAS_Q) {
   try {
     const info = gl.getExtension('WEBGL_debug_renderer_info');
     const gpu = String(info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER));
-    if (/swiftshader|software|llvmpipe/i.test(gpu)) qIndex = 0;
-    else if (/intel|\buhd\b|iris|\bhd graphics|mali|adreno|powervr/i.test(gpu)) qIndex = 1;
+    if (/swiftshader|software|llvmpipe/i.test(gpu)) qIndex = 0;      // MINIMAL
+    else if (/intel|\buhd\b|iris|\bhd graphics|mali|adreno|powervr/i.test(gpu)) qIndex = 1; // STANDARD
   } catch (e) { /* keep CINEMATIC */ }
 }
 
@@ -130,6 +134,7 @@ const uniforms = {
   uStarBright: { value: 1 },
   uSkyFloor: { value: 0.04 },
   uRotSpeed: { value: 1 },
+  uLite: { value: PROFILES[qIndex].lite ? 1 : 0 },
 };
 
 const rayMat = new THREE.ShaderMaterial({
@@ -147,13 +152,48 @@ fsScene.add(fsQuad);
 const camera = new THREE.PerspectiveCamera(44, 1, 0.01, 200);
 camera.position.set(4.49, 2.72, 25.46);
 
+// The ray pass renders into a sub-rect (viewport) of a fixed-size target, so
+// dynamic resolution never reallocates GPU memory — reallocation mid-flight is
+// what used to flash the screen black. The upscale pass stretches that sub-rect
+// to full size; bloom and composite always run at full, fixed resolution.
+const rayTarget = new THREE.WebGLRenderTarget(2, 2, {
+  type: rtType,
+  depthBuffer: false,
+  stencilBuffer: false,
+  minFilter: THREE.LinearFilter,
+  magFilter: THREE.LinearFilter,
+});
+
 const composerTarget = new THREE.WebGLRenderTarget(2, 2, {
   type: rtType,
   depthBuffer: false,
   stencilBuffer: false,
 });
 const composer = new EffectComposer(renderer, composerTarget);
-composer.addPass(new RenderPass(fsScene, fsCam));
+
+const upscalePass = new ShaderPass({
+  uniforms: {
+    tDiffuse: { value: null }, // wired by ShaderPass, unused: we read tRay
+    tRay: { value: rayTarget.texture },
+    uUvScale: { value: new THREE.Vector2(1, 1) },
+    uUvMax: { value: new THREE.Vector2(1, 1) },
+  },
+  vertexShader: COMPOSITE_VERT,
+  fragmentShader: /* glsl */`
+    varying vec2 vUv;
+    uniform sampler2D tRay;
+    uniform vec2 uUvScale;
+    uniform vec2 uUvMax;
+    void main() {
+      // uUvMax clamps half a texel inside the live sub-rect so bilinear taps
+      // never bleed in stale pixels from a previous, larger viewport
+      gl_FragColor = texture2D(tRay, min(vUv * uUvScale, uUvMax));
+    }`,
+});
+// ShaderPass clones its uniforms — a cloned render-target texture is an empty
+// texture, so the live one must be wired up after construction
+upscalePass.uniforms.tRay.value = rayTarget.texture;
+composer.addPass(upscalePass);
 
 const bloomPass = new UnrealBloomPass(new THREE.Vector2(2, 2), 0.55, 0.35, 0.55);
 composer.addPass(bloomPass);
@@ -171,6 +211,58 @@ const compositePass = new ShaderPass({
   fragmentShader: COMPOSITE_FRAG,
 });
 composer.addPass(compositePass);
+
+// MINIMAL fast path: upscale + composite fused into ONE direct-to-screen pass.
+// Software GL pays dearly for every full-res pass, so the composer (and its
+// internal buffer copies) is bypassed entirely; bloom is off in MINIMAL anyway.
+// Uniform objects are shared with the composer passes, so the parameter console
+// and applyRenderScale() drive both paths for free.
+const liteMat = new THREE.ShaderMaterial({
+  uniforms: {
+    tRay: { value: rayTarget.texture },
+    uUvScale: upscalePass.uniforms.uUvScale,
+    uUvMax: upscalePass.uniforms.uUvMax,
+    uRes: compositePass.uniforms.uRes,
+    uTime: compositePass.uniforms.uTime,
+    uVignette: compositePass.uniforms.uVignette,
+    uGrain: compositePass.uniforms.uGrain,
+    uCA: compositePass.uniforms.uCA,
+  },
+  vertexShader: COMPOSITE_VERT,
+  fragmentShader: /* glsl */`
+    precision highp float;
+    varying vec2 vUv;
+    uniform sampler2D tRay;
+    uniform vec2  uUvScale;
+    uniform vec2  uUvMax;
+    uniform vec2  uRes;
+    uniform float uTime;
+    uniform float uVignette;
+    uniform float uGrain;
+    uniform float uCA;
+    vec3 aces(vec3 x) {
+      return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+    }
+    vec2 rayUv(vec2 uv) { return min(uv * uUvScale, uUvMax); }
+    void main() {
+      vec2 dir = vUv - 0.5;
+      float ca = uCA * dot(dir, dir);
+      float r = texture2D(tRay, rayUv(vUv + dir * ca)).r;
+      vec4 c = texture2D(tRay, rayUv(vUv));
+      float b = texture2D(tRay, rayUv(vUv - dir * ca)).b;
+      vec3 col = aces(vec3(r, c.g, b) * 0.95);
+      float aspect = uRes.x / max(uRes.y, 1.0);
+      float vig = smoothstep(1.30, 0.30, length(dir * vec2(aspect, 1.0)) * 1.15);
+      col *= mix(1.0, vig, uVignette);
+      float g = fract(sin(dot(gl_FragCoord.xy + fract(uTime * 13.7) * 97.0,
+                              vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
+      col += g * uGrain * (1.0 - 0.5 * col);
+      gl_FragColor = vec4(col, 1.0);
+    }`,
+  depthTest: false,
+  depthWrite: false,
+});
+const liteQuad = new FullScreenQuad(liteMat);
 
 /* ================= controls ================= */
 
@@ -389,6 +481,8 @@ function applyQuality(persistSteps) {
     state.uSteps = p.steps;
     persistParams();
   }
+  uniforms.uLite.value = p.lite ? 1 : 0;
+  bloomPass.enabled = !p.lite; // bloom's blur chain is the costliest post pass
   uniforms.uSteps.value = Math.round(state.uSteps);
   if (paramInputs.uSteps) {
     paramInputs.uSteps.value = state.uSteps;
@@ -400,17 +494,28 @@ function applyQuality(persistSteps) {
 
 /* ================= resize ================= */
 
-/* dynamic resolution: internal render scale adapts to hold ~60 fps while the
-   CSS size (and therefore the layout) never changes */
-const SCALE_NOTCHES = [0.5, 0.625, 0.75, 0.875, 1];
-let scaleIdx = SCALE_NOTCHES.length - 1;
+/* dynamic resolution: the ray pass renders into a viewport sub-rect scaled by
+   renderScale — continuous, reallocation-free, invisible to change. Buffers are
+   (re)allocated only here, on window resize or profile switch. */
+let renderScale = Number.isFinite(URL_SCALE) ? THREE.MathUtils.clamp(URL_SCALE, 0.25, 1) : 1;
+const MIN_SCALE = 0.3;
 const BLOOM_CAP = 1280; // bloom is low-frequency glow; capping its chain is invisible
 
 function effectiveDpr() {
   if (SHOT) return PROFILES[qIndex].dpr; // deterministic, supersampled stills
   // live: never render more device pixels than the display actually has
   const cap = Math.max(window.devicePixelRatio || 1, 1);
-  return Math.min(PROFILES[qIndex].dpr, cap) * SCALE_NOTCHES[scaleIdx];
+  return Math.min(PROFILES[qIndex].dpr, cap);
+}
+
+function applyRenderScale(force) {
+  const sw = Math.max(1, Math.round(_dbSize.x * renderScale));
+  const sh = Math.max(1, Math.round(_dbSize.y * renderScale));
+  if (!force && sw === uniforms.uRes.value.x && sh === uniforms.uRes.value.y) return;
+  rayTarget.viewport.set(0, 0, sw, sh);
+  uniforms.uRes.value.set(sw, sh);
+  upscalePass.uniforms.uUvScale.value.set(sw / _dbSize.x, sh / _dbSize.y);
+  upscalePass.uniforms.uUvMax.value.set((sw - 0.5) / _dbSize.x, (sh - 0.5) / _dbSize.y);
 }
 
 const _dbSize = new THREE.Vector2();
@@ -424,7 +529,8 @@ function resize() {
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
   renderer.getDrawingBufferSize(_dbSize);
-  uniforms.uRes.value.copy(_dbSize);
+  rayTarget.setSize(_dbSize.x, _dbSize.y);
+  applyRenderScale(true);
   if (_dbSize.x > BLOOM_CAP) {
     bloomPass.setSize(BLOOM_CAP, Math.max(1, Math.round(_dbSize.y * BLOOM_CAP / _dbSize.x)));
   }
@@ -546,32 +652,45 @@ function syncAutoBtn() {
 
 let fpsFrames = 0, fpsTime = 0, fpsValue = 0;
 let hudAccum = 1;
-let lowFpsSeconds = 0, lowFpsAdvised = false;
-let lastScaleChange = 0, lastChangeWasUp = false, upPenaltyUntil = 0;
+let fpsCapMode = URL_FPS === 30; // sticky 30 fps frame lock for weak machines
+let capCountdown = 0, downgradeCountdown = 0;
 
 function profLabel() {
-  const s = SCALE_NOTCHES[scaleIdx];
-  return PROFILES[qIndex].name + (s < 1 ? ' · ' + Math.round(s * 100) + '%' : '');
+  const s = renderScale;
+  return PROFILES[qIndex].name +
+    (s < 0.995 ? ' · ' + Math.round(s * 100) + '%' : '') +
+    (fpsCapMode ? ' · 30 LOCK' : '');
 }
 
-// Hold ~60 fps by trading internal resolution, never simulation quality.
-// Conservative hysteresis so render-target reallocation stays rare.
+// Degradation ladder, all reallocation-free until the last rung:
+// continuous render scale -> 30 fps frame lock -> profile downgrade.
 function adaptResolution() {
-  if (SHOT || document.hidden) return;
-  const now = performance.now();
-  if (fpsValue < 48 && scaleIdx > 0 && now - lastScaleChange > 1500) {
-    if (lastChangeWasUp && now - lastScaleChange < 4000) upPenaltyUntil = now + 20000;
-    scaleIdx--;
-    lastScaleChange = now;
-    lastChangeWasUp = false;
-    resize();
-  } else if (fpsValue > 58.5 && scaleIdx < SCALE_NOTCHES.length - 1 &&
-             now - lastScaleChange > 5000 && now > upPenaltyUntil) {
-    scaleIdx++;
-    lastScaleChange = now;
-    lastChangeWasUp = true;
-    resize();
+  if (SHOT || document.hidden || Number.isFinite(URL_SCALE)) return;
+  const target = fpsCapMode ? 30 : 60;
+  if (fpsValue < target - 8) {
+    renderScale = Math.max(MIN_SCALE, renderScale * Math.max(0.72, fpsValue / target));
+    applyRenderScale();
+  } else if (fpsValue > target - 2.5 && renderScale < 1) {
+    renderScale = Math.min(1, renderScale * 1.05);
+    applyRenderScale();
   }
+  const floored = renderScale <= MIN_SCALE + 0.01;
+  if (!fpsCapMode && floored && fpsValue < 45) {
+    if (++capCountdown >= 4) {
+      fpsCapMode = true;
+      showNotice('⚠ 30 FPS LOCK — STABILITY MODE', 5000);
+    }
+  } else capCountdown = 0;
+  if (fpsCapMode && floored && fpsValue < 24 && qIndex > 0) {
+    if (++downgradeCountdown >= 6) {
+      downgradeCountdown = 0;
+      qIndex--;
+      state.uSteps = PROFILES[qIndex].steps; // session only, not persisted
+      renderScale = 1; // new profile: re-tune from full scale
+      applyQuality(false);
+      showNotice('⚠ AUTO PROFILE: ' + PROFILES[qIndex].name, 5000);
+    }
+  } else downgradeCountdown = 0;
 }
 
 function updateHUD() {
@@ -692,9 +811,7 @@ $('btn-auto').addEventListener('click', () => {
 });
 $('btn-quality').addEventListener('click', () => {
   qIndex = (qIndex + 1) % PROFILES.length;
-  scaleIdx = SCALE_NOTCHES.length - 1; // fresh start; adaptation re-tunes from full scale
-  upPenaltyUntil = 0;
-  lowFpsAdvised = false;
+  renderScale = 1; // fresh start; adaptation re-tunes from full scale
   applyQuality(true);
   showNotice('RENDER PROFILE: ' + PROFILES[qIndex].name + ' — ' + PROFILES[qIndex].steps + ' STEPS / DPR ' + PROFILES[qIndex].dpr, 2200);
 });
@@ -762,9 +879,16 @@ const clock = new THREE.Clock();
 let readyDone = false;
 
 let smoothDt = 1 / 60;
+let lastFrameStamp = 0;
 
-function frame() {
+function frame(now) {
   rafId = requestAnimationFrame(frame);
+  // 30 fps lock: skipped frames cost nothing; clock.getDelta() on the next
+  // rendered frame covers the whole gap, so simulation time stays continuous
+  if (fpsCapMode && !SHOT) {
+    if (now - lastFrameStamp < 1000 / 30 - 0.5) return;
+    lastFrameStamp = now;
+  }
   const dt = Math.min(clock.getDelta(), 0.1);
   simTime += dt;
 
@@ -782,7 +906,11 @@ function frame() {
   compositePass.uniforms.uTime.value = simTime;
 
   try {
-    composer.render();
+    renderer.setRenderTarget(rayTarget);
+    renderer.render(fsScene, fsCam);
+    renderer.setRenderTarget(null);
+    if (PROFILES[qIndex].lite) liteQuad.render(renderer);
+    else composer.render();
   } catch (err) {
     stopLoop();
     showRecover('RENDER FAULT — ' + (err && err.message ? err.message : 'UNKNOWN'));
@@ -804,6 +932,14 @@ function frame() {
   if (SHOT && frames >= 4) {
     stopLoop();
     updateHUD();
+    if (qs.has('dump')) {
+      // expose the still as a data URL for headless capture via --dump-dom
+      const d = document.createElement('div');
+      d.id = 'shot-data';
+      d.style.display = 'none';
+      d.textContent = renderer.domElement.toDataURL('image/png');
+      document.body.appendChild(d);
+    }
     document.title = 'SHOT_OK';
     return;
   }
@@ -814,12 +950,6 @@ function frame() {
     fpsValue = fpsFrames / fpsTime;
     fpsFrames = 0; fpsTime = 0;
     adaptResolution();
-    // sustained low FPS at minimum render scale only suggests a downgrade, never forces one
-    if (fpsValue < 24 && qIndex > 0 && scaleIdx === 0) lowFpsSeconds++; else lowFpsSeconds = 0;
-    if (lowFpsSeconds === 8 && !lowFpsAdvised) {
-      lowFpsAdvised = true;
-      showNotice('⚠ LOW FRAME RATE — CONSIDER QUALITY: STANDARD (QUALITY BUTTON)', 6000);
-    }
   }
   hudAccum += dt;
   if (hudAccum >= 0.25) { hudAccum = 0; updateHUD(); }
@@ -828,7 +958,7 @@ function frame() {
       performance.now() - t0 > URL_BENCH * 1000 && fpsValue > 0) {
     frame._benchDone = true;
     document.title = 'BENCH_OK fps=' + fpsValue.toFixed(1) +
-      ' scale=' + Math.round(SCALE_NOTCHES[scaleIdx] * 100) +
+      ' scale=' + Math.round(renderScale * 100) +
       ' prof=' + PROFILES[qIndex].name +
       ' dpr=' + (window.devicePixelRatio || 1) +
       ' buf=' + _dbSize.x + 'x' + _dbSize.y;
