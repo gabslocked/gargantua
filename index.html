@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>GARGANTUA — Schwarzschild Black Hole Raytracer</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="./css/style.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "./vendor/three.module.js",
+    "three/addons/": "./vendor/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+
+<canvas id="view" aria-label="Real-time relativistic raytracing of a Schwarzschild black hole"></canvas>
+
+<div id="fx" aria-hidden="true"></div>
+
+<div id="hud">
+  <div class="bracket tl" aria-hidden="true"></div>
+  <div class="bracket tr" aria-hidden="true"></div>
+  <div class="bracket bl" aria-hidden="true"></div>
+  <div class="bracket br" aria-hidden="true"></div>
+
+  <div id="title-block">
+    <h1>GARGANTUA</h1>
+    <div class="sub">SUPERMASSIVE BLACK HOLE &middot; 1.0 &times; 10&#8312; M&#9737;</div>
+    <div class="tag">SCHWARZSCHILD METRIC // NULL-GEODESIC RAYTRACING</div>
+  </div>
+
+  <div id="met">
+    <div class="met-label">MISSION ELAPSED</div>
+    <div id="met-time" aria-live="off">00:00:00</div>
+  </div>
+
+  <div id="telemetry">
+    <div class="trow"><span class="tlabel">OBSERVER DISTANCE</span><span id="t-dist">&mdash;</span></div>
+    <div class="trow"><span class="tlabel">DISK INCLINATION</span><span id="t-inc">&mdash;</span></div>
+    <div class="trow"><span class="tlabel">GEODESIC STEPS</span><span id="t-steps">&mdash;</span></div>
+    <div class="trow"><span class="tlabel">RENDER PROFILE</span><span id="t-prof">&mdash;</span></div>
+    <div class="trow"><span class="tlabel">FRAME RATE</span><span id="t-fps">&mdash;</span></div>
+  </div>
+
+  <div id="deck">
+    <div id="deck-title">CINEMATIC SEQUENCE</div>
+    <button id="btn-cine" class="dbtn full active" aria-pressed="true" aria-label="Toggle cinematic sequence">&#9679; CINEMATIC</button>
+    <div class="drow presets">
+      <button id="btn-p1" class="dbtn" aria-label="Fly to poster view">1 POSTER</button>
+      <button id="btn-p2" class="dbtn" aria-label="Fly to edge-on view">2 EDGE</button>
+      <button id="btn-p3" class="dbtn" aria-label="Fly to polar view">3 POLAR</button>
+      <button id="btn-p4" class="dbtn" aria-label="Fly to close view">4 CLOSE</button>
+    </div>
+    <div class="drow quads">
+      <button id="btn-auto" class="dbtn" aria-pressed="false" aria-label="Toggle auto orbit">AUTO</button>
+      <button id="btn-quality" class="dbtn" aria-label="Cycle render quality">QUALITY</button>
+      <button id="btn-params" class="dbtn" aria-pressed="false" aria-label="Toggle parameter console">PARAMS</button>
+      <button id="btn-hud" class="dbtn active" aria-pressed="true" aria-label="Toggle HUD">HUD</button>
+    </div>
+    <button id="btn-sound" class="dbtn full" aria-pressed="false" aria-label="Toggle soundtrack">&#128263; SOUND: OFF</button>
+    <div id="deck-hint">C CINEMA &middot; 1-4 VIEWS &middot; P PARAMS &middot; M SOUND &middot; H HUD</div>
+  </div>
+
+  <div id="hint">DRAG ORBIT &middot; SCROLL/PINCH ZOOM &middot; C CINEMATIC &middot; M SOUND &middot; 1-4 VIEWS &middot; P PARAMS &middot; H HUD</div>
+</div>
+
+<div id="params" class="hidden" role="region" aria-label="Simulation parameters">
+  <div id="params-head">
+    <span>PARAMETERS</span>
+    <button id="btn-reset" aria-label="Reset all parameters">RESET</button>
+  </div>
+  <div id="param-rows"></div>
+</div>
+
+<div id="intro" aria-hidden="true">
+  <div class="card">
+    <div class="pre">REAL-TIME RELATIVISTIC RAYTRACING</div>
+    <div class="big">GARGANTUA</div>
+    <div class="quote">&ldquo;Do not go gentle into that good night.&rdquo;</div>
+  </div>
+</div>
+
+<div id="notice" class="hidden" role="status"></div>
+
+<div id="recover" class="hidden" role="alertdialog" aria-label="Recovery console">
+  <div class="rbox">
+    <div class="rtitle">&#9888; MISSION SYSTEMS FAULT</div>
+    <div id="recover-msg">RENDER PIPELINE ANOMALY DETECTED</div>
+    <div class="rrow">
+      <button id="btn-lowq">LOWER QUALITY</button>
+      <button id="btn-retry">RETRY</button>
+    </div>
+  </div>
+</div>
+
+<script type="module" src="./js/main.js"></script>
+</body>
+</html>
